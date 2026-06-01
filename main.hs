@@ -18,6 +18,7 @@ data Particle = Particle
 data GameState = GameState
   { pistonX         :: Float
   , pistonPrevX     :: Float
+  , pistonVelocity  :: Float
   , dragMode        :: Bool
   , particles       :: [Particle]
   , boxLeft         :: Float
@@ -31,6 +32,12 @@ data GameState = GameState
   , speedHistory    :: [Float]
   , tempHistory     :: [Float]
   , pressureHistory :: [Float]
+  , timeAccum       :: Float
+  , speedAccum      :: Float
+  , tempAccum       :: Float
+  , pressureAccum   :: Float
+  , sampleCount     :: Int
+  , maxSpeed        :: Float
   }
 
 windowWidth, windowHeight :: Int
@@ -55,6 +62,7 @@ initialState =
   in GameState
     { pistonX         = boxRightInit
     , pistonPrevX     = boxRightInit
+    , pistonVelocity  = 0
     , dragMode        = False
     , particles       = ps
     , boxLeft         = boxLeftC
@@ -68,6 +76,12 @@ initialState =
     , speedHistory    = []
     , tempHistory     = []
     , pressureHistory = []
+    , timeAccum       = 0
+    , speedAccum      = 0
+    , tempAccum       = 0
+    , pressureAccum   = 0
+    , sampleCount     = 0
+    , maxSpeed        = 2500
     }
 
 initParticles :: [Particle]
@@ -120,7 +134,7 @@ drawGame gs =
     , pistonHandle
     , particlesPicture (particles gs)
     , hud
-    , Translate 0 (-400) graphs  -- Перемещаем графики вниз
+    , Translate 0 (-400) graphs
     ]
   where
     left   = boxLeft gs
@@ -167,6 +181,9 @@ drawGame gs =
           ke = round (averageKinetic (particles gs))
           width = round (pistonX gs - boxLeft gs)
           pr = round (currentPressure gs)
+          pv = pistonVelocity gs
+          pvDisplay = (fromIntegral (round (pv * 10)) :: Float) / 10
+          mxSpd = maxSpeed gs
       in Translate (-470) 315 $
            Scale 0.16 0.16 $
              Color black $
@@ -175,21 +192,19 @@ drawGame gs =
                  ++ "   Avg KE: " ++ show ke
                  ++ "   Width: " ++ show width
                  ++ "   P: " ++ show pr
-                 ++ "   [+/- add remove]"
+                 ++ "   PistonV: " ++ show pvDisplay
+                 ++ "   MaxSpeed: " ++ show mxSpd
+                 ++ "   [+/- add remove] [1-9 max speed]"
 
     graphs =
-      let revSpeed = reverse (speedHistory gs)
-          revTemp  = reverse (tempHistory gs)
-          revPress = reverse (pressureHistory gs)
-          -- Графики теперь рисуются относительно нового центра (после Translate)
-          -- поэтому используем координаты в локальной системе
-          graphY1 = 60   -- верхний график (скорость)
-          graphY2 = 25   -- средний график (температура)
-          graphY3 = -10  -- нижний график (давление)
+      let -- Не переворачиваем списки, чтобы первый элемент был самым новым
+          graphY1 = 60
+          graphY2 = 25
+          graphY3 = -10
       in Pictures
-           [ drawGraph "Speed"    revSpeed  (-400) 400 graphY1 (graphY1 + 30) (makeColorI 80 160 255 255)
-           , drawGraph "Temp"     revTemp   (-400) 400 graphY2 (graphY2 + 30) (makeColorI 255 180 60 255)
-           , drawGraph "Pressure" revPress  (-400) 400 graphY3 (graphY3 + 30) (makeColorI 255 80 80 255)
+           [ drawGraph "Speed"    (speedHistory gs)    (-400) 400 graphY1 (graphY1 + 30) (makeColorI 80 160 255 255)
+           , drawGraph "Temp"     (tempHistory gs)     (-400) 400 graphY2 (graphY2 + 30) (makeColorI 255 180 60 255)
+           , drawGraph "Pressure" (pressureHistory gs) (-400) 400 graphY3 (graphY3 + 30) (makeColorI 255 80 80 255)
            ]
 
 speedColor :: Float -> Color
@@ -197,7 +212,9 @@ speedColor v
   | v < 80    = makeColorI 80 160 255 255
   | v < 140   = makeColorI 80 220 180 255
   | v < 220   = makeColorI 255 200 70 255
-  | otherwise = makeColorI 255 100 90 255
+  | v < 300   = makeColorI 255 150 50 255
+  | v < 400   = makeColorI 255 80 40 255
+  | otherwise = makeColorI 255 30 30 255
 
 -- =========================
 -- GRAPH DRAWING
@@ -209,10 +226,12 @@ drawGraph name values xL xR yB yT col =
     axisLine = Color (greyN 0.4) $ Line [(xL, yB), (xR, yB)]
     label = Translate (xL - 30) ((yB + yT)/2) $ Scale 0.1 0.1 $ Color col $ Text name
 
+    -- Строим график слева направо (от старых значений к новым)
     plot = case values of
       [] -> Blank
       _ ->
         let n = length values
+            reversedValues = reverse values  -- Переворачиваем для отрисовки слева направо
             minV = minimum values
             maxV = maximum values
             range = if maxV == minV then 1 else maxV - minV
@@ -222,15 +241,15 @@ drawGraph name values xL xR yB yT col =
             scaleY v = yB + (yT - yB) * ((v - dispMin) / (dispMax - dispMin))
             xs = map fromIntegral [0 .. n-1]
             pts = zipWith (\i v -> ( xL + (xR - xL) * (i / fromIntegral (max 1 (n-1)))
-                                   , scaleY v )) xs values
+                                   , scaleY v )) xs reversedValues
         in Color col $ Line pts
 
+    -- Отображаем текущее значение (первый элемент списка - самое новое)
     currentLabel = case values of
       [] -> Blank
-      (v:_) ->
-        let n = length values
-            minV = minimum values
-            maxV = maximum values
+      (v:_) ->  -- v - это самое новое значение (голова списка)
+        let minV = if null values then 0 else minimum values
+            maxV = if null values then 1 else maximum values
             range = if maxV == minV then 1 else maxV - minV
             margin = range * 0.1
             dispMin = minV - margin
@@ -259,6 +278,18 @@ handleEvent (EventMotion (x, _)) gs
 handleEvent (EventKey (Char '+') Down _ _) gs = addParticle gs
 handleEvent (EventKey (Char '=') Down _ _) gs = addParticle gs
 handleEvent (EventKey (Char '-') Down _ _) gs = removeParticle gs
+
+handleEvent (EventKey (Char '1') Down _ _) gs = gs { maxSpeed = 100 }
+handleEvent (EventKey (Char '2') Down _ _) gs = gs { maxSpeed = 200 }
+handleEvent (EventKey (Char '3') Down _ _) gs = gs { maxSpeed = 300 }
+handleEvent (EventKey (Char '4') Down _ _) gs = gs { maxSpeed = 400 }
+handleEvent (EventKey (Char '5') Down _ _) gs = gs { maxSpeed = 500 }
+handleEvent (EventKey (Char '6') Down _ _) gs = gs { maxSpeed = 600 }
+handleEvent (EventKey (Char '7') Down _ _) gs = gs { maxSpeed = 800 }
+handleEvent (EventKey (Char '8') Down _ _) gs = gs { maxSpeed = 1000 }
+handleEvent (EventKey (Char '9') Down _ _) gs = gs { maxSpeed = 1500 }
+handleEvent (EventKey (Char '0') Down _ _) gs = gs { maxSpeed = 2000 }
+
 handleEvent _ gs = gs
 
 clamp :: Float -> Float -> Float -> Float
@@ -273,12 +304,8 @@ addParticle gs =
   let gen = rng gs
       (x, g1) = randomR (boxLeft gs + 20, pistonX gs - 20) gen
       (y, g2) = randomR (boxBottom gs + 20, boxTop gs - 20) g1
-      currentWidth = pistonX gs - boxLeft gs
-      speedScale = (initWidth gs / currentWidth) ** (1/3 :: Float)
-      baseSpeed = 150
-      adjustedSpeed = baseSpeed * speedScale
-      (vx, g3) = randomR (-adjustedSpeed, adjustedSpeed) g2
-      (vy, g4) = randomR (-adjustedSpeed, adjustedSpeed) g3
+      (vx, g3) = randomR (-150, 150) g2
+      (vy, g4) = randomR (-150, 150) g3
       p = Particle (x, y) (vx, vy) 10 1
   in gs { particles = p : particles gs, rng = g4 }
 
@@ -286,52 +313,98 @@ removeParticle :: GameState -> GameState
 removeParticle gs =
   gs { particles = if null (particles gs) then [] else tail (particles gs) }
 
+limitSpeed :: Float -> Particle -> Particle
+limitSpeed maxSpd p =
+  let (vx, vy) = pVel p
+      speed = sqrt (vx*vx + vy*vy)
+  in if speed > maxSpd
+     then let scale = maxSpd / speed
+          in p { pVel = (vx * scale, vy * scale) }
+     else p
+
 -- =========================
 -- SIMULATION
 -- =========================
 
 stepSim :: Float -> GameState -> GameState
 stepSim dt gs =
-  let currentWidth = pistonX gs - boxLeft gs
-      targetAvgSpeed = initAvgSpeed gs * (initWidth gs / currentWidth) ** (3 :: Float)
-      currentAvgSpeed = avgSpeed (particles gs)
-      scaleFactor = if currentAvgSpeed == 0 then 1.0
-                    else targetAvgSpeed / currentAvgSpeed
-      scaledPs = map (scaleVelocity scaleFactor) (particles gs)
-      (finalPs, impulseSum) = evolve dt scaledPs (boxLeft gs, pistonX gs, boxTop gs, boxBottom gs)
+  let pistonV = if dt > 0 then (pistonX gs - pistonPrevX gs) / dt else 0
+      
+      limitedPs = map (limitSpeed (maxSpeed gs)) (particles gs)
+      
+      (finalPs, impulseSum) = evolve dt pistonV limitedPs 
+                                (boxLeft gs, pistonX gs, boxTop gs, boxBottom gs)
+      
+      finalLimitedPs = map (limitSpeed (maxSpeed gs)) finalPs
+      
       height = boxTop gs - boxBottom gs
+      
       pressure = if dt > 0 && height > 0 then impulseSum / (dt * height) else 0
-      spd = avgSpeed finalPs
-      tmp = averageKinetic finalPs
-      maxHist = 200
-      newSpeedHist = take maxHist (spd : speedHistory gs)
-      newTempHist = take maxHist (tmp : tempHistory gs)
-      newPressHist = take maxHist (pressure : pressureHistory gs)
-  in gs { particles       = finalPs
+      
+      spd = avgSpeed finalLimitedPs
+      tmp = averageKinetic finalLimitedPs
+      
+      newTimeAccum = timeAccum gs + dt
+      newSpeedAccum = speedAccum gs + spd
+      newTempAccum = tempAccum gs + tmp
+      newPressureAccum = pressureAccum gs + pressure
+      newSampleCount = sampleCount gs + 1
+      
+      (finalSpeedHist, finalTempHist, finalPressHist, finalTimeAccum, finalSpeedAccum, finalTempAccum, finalPressureAccum, finalSampleCount) =
+        if newTimeAccum >= 1.0
+        then
+          let avgSpd = newSpeedAccum / fromIntegral newSampleCount
+              avgTmp = newTempAccum / fromIntegral newSampleCount
+              avgPrs = newPressureAccum / fromIntegral newSampleCount
+              maxHist = 200
+          in ( take maxHist (avgSpd : speedHistory gs)
+             , take maxHist (avgTmp : tempHistory gs)
+             , take maxHist (avgPrs : pressureHistory gs)
+             , 0
+             , 0
+             , 0
+             , 0
+             , 0
+             )
+        else
+          ( speedHistory gs
+          , tempHistory gs
+          , pressureHistory gs
+          , newTimeAccum
+          , newSpeedAccum
+          , newTempAccum
+          , newPressureAccum
+          , newSampleCount
+          )
+      
+  in gs { particles       = finalLimitedPs
         , pistonPrevX     = pistonX gs
+        , pistonVelocity  = pistonV
         , currentPressure = pressure
-        , speedHistory    = newSpeedHist
-        , tempHistory     = newTempHist
-        , pressureHistory = newPressHist
+        , speedHistory    = finalSpeedHist
+        , tempHistory     = finalTempHist
+        , pressureHistory = finalPressHist
+        , timeAccum       = finalTimeAccum
+        , speedAccum      = finalSpeedAccum
+        , tempAccum       = finalTempAccum
+        , pressureAccum   = finalPressureAccum
+        , sampleCount     = finalSampleCount
         }
-  where
-    scaleVelocity factor p = p { pVel = (vx * factor, vy * factor) }
-      where (vx, vy) = pVel p
 
-evolve :: Float -> [Particle] -> (Float, Float, Float, Float) -> ([Particle], Float)
-evolve dt ps box =
+evolve :: Float -> Float -> [Particle] -> (Float, Float, Float, Float) -> ([Particle], Float)
+evolve dt pistonV ps box =
   let maxSpeed = maximum (1 : [sqrt (vx*vx + vy*vy) | p <- ps, let (vx, vy) = pVel p])
       subSteps = max 1 (ceiling (maxSpeed * dt / 8))
       subDt = dt / fromIntegral subSteps
       stepFunc (currentPs, accImp) _ =
-        let (newPs, imp) = stepSub subDt box currentPs
+        let (newPs, imp) = stepSub subDt pistonV box currentPs
         in (newPs, accImp + imp)
   in foldl' stepFunc (ps, 0) [1..subSteps]
 
-stepSub :: Float -> (Float, Float, Float, Float) -> [Particle] -> ([Particle], Float)
-stepSub dt box ps =
+stepSub :: Float -> Float -> (Float, Float, Float, Float) -> [Particle] -> ([Particle], Float)
+stepSub dt pistonV box ps =
   let moved = map (moveParticle dt) ps
-      (resolved, impulses) = unzip $ map (resolveWalls box) moved
+      (resolved, impulses) = unzip $ map (resolveWalls pistonV box) moved
       totalImpulse = sum impulses
       final = iterativeCollisionResolution resolved
   in (final, totalImpulse)
@@ -342,24 +415,45 @@ moveParticle dt p =
       (vx, vy) = pVel p
   in p { pPos = (x + vx * dt, y + vy * dt) }
 
-resolveWalls :: (Float, Float, Float, Float) -> Particle -> (Particle, Float)
-resolveWalls (left, right, topY, botY) p =
+resolveWalls :: Float -> (Float, Float, Float, Float) -> Particle -> (Particle, Float)
+resolveWalls pistonV (left, right, topY, botY) p =
   let (x, y) = pPos p
       (vx, vy) = pVel p
       r = pRadius p
-      impulseLeft = if x - r < left then pMass p * (abs vx - vx) else 0
-      (nx, nvx)
-        | x - r < left  = (left + r, abs vx)
-        | x + r > right = (right - r, -abs vx)
-        | otherwise     = (x, vx)
-      (ny, nvy)
-        | y - r < botY  = (botY + r, abs vy)
-        | y + r > topY  = (topY - r, -abs vy)
-        | otherwise     = (y, vy)
-  in (p { pPos = (nx, ny), pVel = (nvx, nvy) }, impulseLeft)
+      m = pMass p
+
+      (x1, vx1, impLeft)
+        | x - r < left =
+            let newVx = abs vx
+                impulse = m * (newVx - vx)
+            in (left + r, newVx, impulse)
+        | otherwise =
+            (x, vx, 0)
+
+      (x2, vx2, impRight)
+        | x1 + r > right =
+            let newVx = 2 * pistonV - vx1
+                impulse = m * (vx1 - newVx)
+            in (right - r, newVx, impulse)
+        | otherwise =
+            (x1, vx1, impLeft)
+
+      (y1, vy1)
+        | y - r < botY =
+            (botY + r, abs vy)
+        | otherwise =
+            (y, vy)
+
+      (y2, vy2)
+        | y1 + r > topY =
+            (topY - r, -abs vy1)
+        | otherwise =
+            (y1, vy1)
+
+  in ( p { pPos = (x2, y2), pVel = (vx2, vy2) }, impRight )
 
 -- =========================
--- COLLISIONS (FIXED)
+-- COLLISIONS
 -- =========================
 
 iterativeCollisionResolution :: [Particle] -> [Particle]
